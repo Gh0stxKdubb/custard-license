@@ -1,0 +1,20 @@
+{
+  "name": "custard-license-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "License + payload server for CustardClient (Gilla Quest mod).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "bun test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "pg-mem": "^3.0.5"
+  }
+}
