@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS payloads (
   sha256     TEXT NOT NULL,
   size       BIGINT NOT NULL,
   filename   TEXT NOT NULL DEFAULT 'payload.zip',
-  data       TEXT NOT NULL, -- base64 of the payload zip
+  data       TEXT NOT NULL, -- legacy inline base64 (empty; payload lives in payload_chunks)
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS payload_chunks (
+  payload_id INTEGER NOT NULL,
+  idx        INTEGER NOT NULL,
+  data       TEXT NOT NULL, -- base64 slice of the payload zip (3 MiB pieces)
+  PRIMARY KEY (payload_id, idx)
 );

@@ -17,13 +17,14 @@
 const crypto = require('node:crypto');
 
 const API_VERSION = 'custard-1';
-const WORKER_VERSION = 'custard-license-1.0';
+const WORKER_VERSION = 'custard-license-1.1';
 const DEFAULT_PREFIX = 'CUST';
 const DEFAULT_PAYLOAD_VERSION = '6.67-wvr-515899';
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 const TOKEN_TTL_SECONDS = 3650 * 24 * 3600;
 const MAX_JSON_BODY = 64 * 1024;
 const MAX_PAYLOAD_BODY = 300 * 1024 * 1024;
+const PAYLOAD_CHUNK_BYTES = 3 * 1024 * 1024; // multiple of 3 so each base64 chunk decodes on its own
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS license_keys (
@@ -48,6 +49,12 @@ CREATE TABLE IF NOT EXISTS payloads (
   filename   TEXT NOT NULL DEFAULT 'payload.zip',
   data       TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS payload_chunks (
+  payload_id INTEGER NOT NULL,
+  idx        INTEGER NOT NULL,
+  data       TEXT NOT NULL,
+  PRIMARY KEY (payload_id, idx)
 );`;
 
 // ---------- helpers ----------
@@ -141,6 +148,65 @@ function readBody(req, limit) {
   });
 }
 
+// Stream the raw request body into payload_chunks (3 MiB pieces) inside one transaction.
+// Keeps memory low on small instances so a ~36 MB zip can be stored safely.
+async function storePayloadStream(req, pool, opts) {
+  const chunkBytes = Number(opts.chunkBytes) || PAYLOAD_CHUNK_BYTES;
+  const hash = crypto.createHash('sha256');
+  let size = 0;
+  let index = 0;
+  let pending = Buffer.alloc(0);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM payload_chunks WHERE payload_id = 1');
+    for await (const c of req) {
+      size += c.length;
+      if (size > MAX_PAYLOAD_BODY) {
+        throw Object.assign(new Error('body too large'), { status: 413 });
+      }
+      hash.update(c);
+      pending = pending.length ? Buffer.concat([pending, c]) : c;
+      while (pending.length >= chunkBytes) {
+        const all = pending;
+        const chunk = all.subarray(0, chunkBytes);
+        pending = Buffer.from(all.subarray(chunkBytes));
+        await client.query(
+          'INSERT INTO payload_chunks (payload_id, idx, data) VALUES (1, $1, $2)',
+          [index++, chunk.toString('base64')]
+        );
+      }
+    }
+    if (pending.length > 0) {
+      await client.query(
+        'INSERT INTO payload_chunks (payload_id, idx, data) VALUES (1, $1, $2)',
+        [index++, pending.toString('base64')]
+      );
+      pending = Buffer.alloc(0);
+    }
+    if (size === 0) {
+      throw Object.assign(new Error('empty payload'), { status: 400 });
+    }
+    const sha256 = hash.digest('hex');
+    await client.query(
+      `INSERT INTO payloads (id, version, sha256, size, filename, data, updated_at)
+       VALUES (1, $1, $2, $3, $4, '', now())
+       ON CONFLICT (id) DO UPDATE
+         SET version = EXCLUDED.version, sha256 = EXCLUDED.sha256, size = EXCLUDED.size,
+             filename = EXCLUDED.filename, data = '', updated_at = now()`,
+      [String(opts.version), sha256, size, String(opts.filename)]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 async function readJson(req) {
   const buf = await readBody(req, MAX_JSON_BODY);
   if (!buf.length) return {};
@@ -171,6 +237,7 @@ function createApp(options) {
   const pool = options.pool;
   const env = options.env || process.env;
   const adminToken = String(options.adminToken || env.ADMIN_TOKEN || '');
+  const payloadChunkBytes = Number(options.payloadChunkBytes) || PAYLOAD_CHUNK_BYTES;
   const licenseSecret = String(options.licenseSecret || env.LICENSE_SECRET || adminToken || 'custard-dev-secret');
   let schemaReady = null;
 
@@ -337,18 +404,40 @@ function createApp(options) {
       }
       const meta = await getPayloadMeta();
       if (!meta) return send(res, 503, { ok: false, error: 'payload not uploaded yet', reason: 'payload not uploaded yet' });
-      const data = await pool.query('SELECT data FROM payloads WHERE id = 1');
-      const raw = data.rows[0] && data.rows[0].data;
-      const body = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw || ''), 'base64');
+      const total = Number(meta.size);
       res.writeHead(200, {
         'Content-Type': 'application/zip',
-        'Content-Length': body.length,
+        'Content-Length': total,
         'Content-Disposition': 'attachment; filename="' + String(meta.filename || 'payload.zip').replace(/[^A-Za-z0-9._-]/g, '_') + '"',
         'X-WVR-Payload-Sha256': String(meta.sha256),
         'X-WVR-Payload-Version': String(meta.version),
         'Cache-Control': 'no-store',
       });
-      return res.end(body);
+      const chunkCount = Math.max(1, Math.ceil(total / payloadChunkBytes));
+      const client = await pool.connect();
+      try {
+        for (let i = 0; i < chunkCount; i++) {
+          const r = await client.query(
+            'SELECT data FROM payload_chunks WHERE payload_id = 1 AND idx = $1',
+            [i]
+          );
+          const raw = r.rows[0] && r.rows[0].data;
+          if (raw === undefined || raw === null) break;
+          const body = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'base64');
+          const ok = res.write(body);
+          if (res.destroyed) break;
+          if (!ok) {
+            await Promise.race([
+              new Promise((r2) => res.once('drain', r2)),
+              new Promise((r2) => res.once('close', r2)),
+            ]);
+          }
+          if (res.destroyed) break;
+        }
+      } finally {
+        client.release();
+      }
+      return res.end();
     }
 
     // ---- admin ----
@@ -444,17 +533,7 @@ function createApp(options) {
           return send(res, 400, { ok: false, error: 'invalid version', reason: 'invalid version' });
         }
         const filename = String(url.searchParams.get('filename') || 'payload.zip').replace(/[^A-Za-z0-9._-]/g, '_');
-        const buf = await readBody(req, MAX_PAYLOAD_BODY);
-        if (!buf.length) return send(res, 400, { ok: false, error: 'empty payload', reason: 'empty payload' });
-        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-        await pool.query(
-          `INSERT INTO payloads (id, version, sha256, size, filename, data, updated_at)
-           VALUES (1, $1, $2, $3, $4, $5, now())
-           ON CONFLICT (id) DO UPDATE
-             SET version = EXCLUDED.version, sha256 = EXCLUDED.sha256, size = EXCLUDED.size,
-                 filename = EXCLUDED.filename, data = EXCLUDED.data, updated_at = now()`,
-          [version, sha256, buf.length, filename, buf.toString('base64')]
-        );
+        await storePayloadStream(req, pool, { version, filename, chunkBytes: payloadChunkBytes });
         const meta = await getPayloadMeta();
         return send(res, 200, { ok: true, payload: payloadOut(meta, base) });
       }
